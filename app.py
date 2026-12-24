@@ -4,6 +4,7 @@ Paste a YouTube video or playlist link and download it as MP3 (audio) or MP4 (vi
 """
 
 import json
+import ipaddress
 import os
 import re
 import shutil
@@ -40,24 +41,27 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TEMP_DIR = os.path.join(BASE_DIR, 'temp')
 os.makedirs(TEMP_DIR, exist_ok=True)
 
-YOUTUBE_COOKIES = _find_youtube_cookies()
+def current_youtube_cookies():
+    """Resolve cookie configuration at use time so file changes take effect."""
+    return _find_youtube_cookies()
 
 
 def _yt_opts(**extra):
     """Return yt-dlp opts for YouTube with cookies and WARP proxy if available."""
     opts = dict(YDL_BASE_OPTS)
-    if YOUTUBE_COOKIES:
-        opts['cookiefile'] = YOUTUBE_COOKIES
+    cookies = current_youtube_cookies()
+    if cookies:
+        opts['cookiefile'] = cookies
     if _warp_available():
         opts['proxy'] = WARP_PROXY
     opts.update(extra)
     return opts
 
-# Clear leftovers from previous runs.
-for old in os.listdir(TEMP_DIR):
-    shutil.rmtree(os.path.join(TEMP_DIR, old), ignore_errors=True)
+# A periodic janitor removes abandoned directories without touching active jobs.
 
-MAX_ITEMS = 1000  # safety cap for playlist batches
+MAX_ITEMS = 1000
+MAX_CONCURRENT_JOBS = 3
+JOB_TTL_SECONDS = 6 * 60 * 60
 
 jobs = {}
 jobs_lock = threading.Lock()
@@ -65,6 +69,49 @@ jobs_lock = threading.Lock()
 INFO_CACHE_TTL = 30 * 60
 info_cache = {}
 info_cache_lock = threading.Lock()
+
+
+def validate_media_url(value):
+    """Allow only HTTP(S) URLs on supported public media domains."""
+    try:
+        parsed = urlparse(value)
+        host = (parsed.hostname or '').lower().rstrip('.')
+        if parsed.scheme not in ('http', 'https') or not host or parsed.username or parsed.password:
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+            if not ip.is_global:
+                return False
+        except ValueError:
+            pass
+        allowed = (
+            'youtube.com', 'youtu.be', 'youtube-nocookie.com', 'instagram.com', 'instagr.am',
+            'cdninstagram.com', 'fbcdn.net', 'fna.fbcdn.net',
+            'spotify.com', 'vimeo.com', 'soundcloud.com', 'dailymotion.com', 'reddit.com',
+            'redd.it', 'tiktok.com', 'twitter.com', 'x.com', 'facebook.com', 'fb.watch',
+        )
+        return any(host == domain or host.endswith('.' + domain) for domain in allowed)
+    except (TypeError, ValueError):
+        return False
+
+
+def cleanup_expired_jobs():
+    now = time.time()
+    with jobs_lock:
+        expired = [job_id for job_id, job in jobs.items()
+                   if job.status in ('done', 'error') and now - job.created_at > JOB_TTL_SECONDS]
+        old_folders = [jobs.pop(job_id).folder for job_id in expired]
+    for folder in old_folders:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def job_janitor():
+    while True:
+        time.sleep(300)
+        cleanup_expired_jobs()
+
+
+threading.Thread(target=job_janitor, daemon=True).start()
 
 
 def get_cached_info(url):
@@ -98,6 +145,7 @@ YDL_BASE_OPTS = {
     'ignoreerrors': True,
     'retries': 5,
     'fragment_retries': 5,
+    'concurrent_fragment_downloads': 4,
     'extractor_retries': 3,
     'socket_timeout': 45,
     'http_headers': {
@@ -126,6 +174,7 @@ def _warp_available():
 class DownloadJob:
     def __init__(self, job_id, items, file_type, quality):
         self.job_id = job_id
+        self.created_at = time.time()
         self.items = items          # list of {'url', 'title'}
         self.file_type = file_type  # 'mp3' | 'mp4'
         self.quality = quality      # quality label for mp4
@@ -136,9 +185,18 @@ class DownloadJob:
         self.output_path = None
         self.error = None
         self.failed = []
-        self.folder = os.path.join(TEMP_DIR, job_id)
+        self.base_folder = os.path.join(TEMP_DIR, job_id)
+        self._folder_local = threading.local()
         self.chunk_limit = 8
         self.zip_folder = None
+
+    @property
+    def folder(self):
+        return getattr(self._folder_local, 'path', self.base_folder)
+
+    @folder.setter
+    def folder(self, path):
+        self._folder_local.path = path
 
 
 def safe_name(name):
@@ -729,10 +787,11 @@ def _fetch_video_info_ytdlp(url):
     ]
     if warp:
         candidates.append(dict(YDL_BASE_OPTS, skip_download=True, noplaylist=True, proxy=WARP_PROXY))
-    if YOUTUBE_COOKIES:
-        candidates.append(dict(YDL_BASE_OPTS, skip_download=True, noplaylist=True, cookiefile=YOUTUBE_COOKIES))
-    if warp and YOUTUBE_COOKIES:
-        candidates.append(dict(YDL_BASE_OPTS, skip_download=True, noplaylist=True, cookiefile=YOUTUBE_COOKIES, proxy=WARP_PROXY))
+    cookies = current_youtube_cookies()
+    if cookies:
+        candidates.append(dict(YDL_BASE_OPTS, skip_download=True, noplaylist=True, cookiefile=cookies))
+    if warp and cookies:
+        candidates.append(dict(YDL_BASE_OPTS, skip_download=True, noplaylist=True, cookiefile=cookies, proxy=WARP_PROXY))
     info = None
     for opts in candidates:
         try:
@@ -795,10 +854,11 @@ def _fetch_playlist_info_ytdlp(url):
     candidates = [dict(YDL_BASE_OPTS, skip_download=True, extract_flat=True, playlistend=MAX_ITEMS)]
     if warp:
         candidates.append(dict(YDL_BASE_OPTS, skip_download=True, extract_flat=True, playlistend=MAX_ITEMS, proxy=WARP_PROXY))
-    if YOUTUBE_COOKIES:
-        candidates.append(dict(YDL_BASE_OPTS, skip_download=True, extract_flat=True, playlistend=MAX_ITEMS, cookiefile=YOUTUBE_COOKIES))
-    if warp and YOUTUBE_COOKIES:
-        candidates.append(dict(YDL_BASE_OPTS, skip_download=True, extract_flat=True, playlistend=MAX_ITEMS, cookiefile=YOUTUBE_COOKIES, proxy=WARP_PROXY))
+    cookies = current_youtube_cookies()
+    if cookies:
+        candidates.append(dict(YDL_BASE_OPTS, skip_download=True, extract_flat=True, playlistend=MAX_ITEMS, cookiefile=cookies))
+    if warp and cookies:
+        candidates.append(dict(YDL_BASE_OPTS, skip_download=True, extract_flat=True, playlistend=MAX_ITEMS, cookiefile=cookies, proxy=WARP_PROXY))
     info = None
     for opts in candidates:
         try:
@@ -899,6 +959,8 @@ def api_info():
     url = (data.get('url') or '').strip()
     if not url:
         return jsonify({'error': 'Please enter a YouTube or Spotify link.'}), 400
+    if not validate_media_url(url):
+        return jsonify({'error': 'Please use a supported public media URL.'}), 400
     cached = get_cached_info(url)
     if cached is not None:
         return jsonify(cached)
@@ -955,11 +1017,22 @@ def api_download():
     for item in items:
         if not isinstance(item, dict) or not str(item.get('url', '')).strip():
             return jsonify({'error': 'Invalid video item.'}), 400
+        if not validate_media_url(str(item.get('url', '')).strip()):
+            return jsonify({'error': 'A video URL is unsupported or unsafe.'}), 400
+
+    cleanup_expired_jobs()
+    with jobs_lock:
+        active_jobs = sum(job.status in ('queued', 'running') for job in jobs.values())
+        if active_jobs >= MAX_CONCURRENT_JOBS:
+            return jsonify({'error': 'The server is busy. Try again after a download finishes.'}), 429
 
     job_id = uuid.uuid4().hex
     clean_items = []
     for item in items:
-        clean = {'url': item['url'].strip(), 'title': str(item.get('title') or '')}
+        clean = {'url': item['url'].strip(), 'title': safe_name(str(item.get('title') or 'download'))}
+        if item.get('source') == 'instagram':
+            clean['source'] = 'instagram'
+            clean['id'] = re.sub(r'[^A-Za-z0-9_-]', '', str(item.get('id') or ''))
         if item.get('query'):
             clean['query'] = str(item['query'])
         clean_items.append(clean)
@@ -990,12 +1063,12 @@ def build_download_opts(job, index, hook):
     # Downloads must raise on failure (HTTP 403 etc.) so the retry logic in
     # run_job can retry instead of silently producing nothing.
     opts['ignoreerrors'] = False
-    # The web player client is throttled (HTTP 403) on this network; the
-    # android client is not. Always prefer it for the actual download.
-    opts['extractor_args'] = {'youtube': {'player_client': ['android']}}
+    # Use yt-dlp's default client selection. Forcing Android can expose no
+    # downloadable formats for videos that the info lookup can still inspect.
     # Cookies + WARP proxy for YouTube (bypasses bot detection + IP blocks).
-    if YOUTUBE_COOKIES:
-        opts['cookiefile'] = YOUTUBE_COOKIES
+    cookies = current_youtube_cookies()
+    if cookies:
+        opts['cookiefile'] = cookies
     if _warp_available():
         opts['proxy'] = WARP_PROXY
     opts.update({
@@ -1010,17 +1083,10 @@ def build_download_opts(job, index, hook):
         opts['format'] = 'bestaudio/best'
     else:
         h = QUALITY_HEIGHTS.get(job.quality, 1080)
-        # Fast path: native MP4 (H.264, else AV1) -> remux, no re-encode.
-        # Slow fallback: VP9/webm -> re-encode to MP4 (veryfast preset).
-        opts['format'] = (
-            f'bv*[height<={h}][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/'
-            f'b[height<={h}][ext=mp4]/'
-            f'bv*[height<={h}][ext=mp4]+ba[ext=m4a]/'
-            f'bv*[height<={h}][vcodec^=avc1]+ba[ext=m4a]/'
-            f'bv*[height<={h}]+ba[ext=m4a]/'
-            f'bv*[height<={h}]+ba/'
-            f'b[height<={h}]/b'
-        )
+        # Keep the quality ceiling when possible, then permit yt-dlp's best
+        # available combined format if that video has no separate streams.
+        opts['format'] = f'bestvideo*[height<={h}]+bestaudio/best[height<={h}]/best'
+        opts['merge_output_format'] = 'mp4'
         opts['postprocessors'] = [{
             'key': 'FFmpegVideoConvertor',
             'preferedformat': 'mp4',
@@ -1128,9 +1194,14 @@ def _download_url(job, item, index, url):
         try:
             _download_url_ytdlp(job, item, index, url)
             return
-        except Exception:
-            _download_url_proxy(job, item, index, url)
-            return
+        except Exception as ytdlp_error:
+            try:
+                _download_url_proxy(job, item, index, url)
+                return
+            except Exception as proxy_error:
+                raise RuntimeError(
+                    f'yt-dlp failed ({ytdlp_error}); proxy fallback failed ({proxy_error})'
+                ) from ytdlp_error
 
     _download_url_ytdlp(job, item, index, url)
 
@@ -1297,8 +1368,35 @@ def _download_instagram(job, item, index, url):
                     f.write(chunk)
         return
 
-    # Videos: the CDN URL is a DASH segment.  Use Playwright to fetch the
-    # blob URL (complete merged video) from the page context.
+    # Try the signed CDN URL outside the browser first. Browser fetch() is
+    # blocked for some Instagram media by cross-origin restrictions.
+    direct_path = os.path.join(job.folder, f'.instagram-{uuid.uuid4().hex}.bin')
+    try:
+        req = urllib.request.Request(url, headers={
+            'User-Agent': YDL_BASE_OPTS['http_headers']['User-Agent'],
+            'Referer': 'https://www.instagram.com/',
+        })
+        with urllib.request.urlopen(req, timeout=120) as resp, open(direct_path, 'wb') as out:
+            shutil.copyfileobj(resp, out)
+        if os.path.getsize(direct_path) < 1024:
+            raise RuntimeError('Instagram CDN returned an incomplete response.')
+        if job.file_type == 'mp3':
+            target = os.path.join(job.folder, f'{title}.mp3')
+            encode_mp3(direct_path, target, max_chunks=job.chunk_limit)
+        else:
+            target = os.path.join(job.folder, f'{title}.mp4')
+            subprocess.run([
+                'ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-i', direct_path,
+                '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
+                '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', target,
+            ], check=True, capture_output=True, text=True, timeout=300)
+        os.remove(direct_path)
+        return
+    except Exception:
+        if os.path.exists(direct_path):
+            os.remove(direct_path)
+
+    # Fallback to the browser-rendered media path.
     shortcode = item.get('id', '')
     page_url = f'https://www.instagram.com/reel/{shortcode}/'
 
@@ -1358,6 +1456,8 @@ def _download_instagram(job, item, index, url):
 
 def download_item(job, item, index):
     """Download one playlist item, trying several YouTube search matches."""
+    if not validate_media_url(item.get('url', '')):
+        raise ValueError('Unsupported or unsafe media URL')
     if not item.get('query'):
         before = set(os.listdir(job.folder))
         try:
@@ -1397,12 +1497,16 @@ def run_job(job):
     os.makedirs(job.folder, exist_ok=True)
     job.status = 'running'
     total = len(job.items)
+    # Each worker gets a separate folder, so retry cleanup cannot remove
+    # another track's partial or completed output.
     workers = min(10, max(1, total))
     job.chunk_limit = max(1, os.cpu_count() // workers) if os.cpu_count() else 4
     done_count = [0]
 
     def process(entry):
         i, item = entry
+        job.folder = os.path.join(job.base_folder, f'{i + 1:04d}')
+        os.makedirs(job.folder, exist_ok=True)
         job.current = item['title'] or item['url']
         # Never skip a song: try progressively simpler search queries, and
         # back off between attempts (YouTube intermittently throttles 403).
@@ -1419,7 +1523,8 @@ def run_job(job):
                     break
                 except Exception as e:
                     last_err = e
-                    time.sleep(min(4 * (attempt + 1), 15))
+                    if attempt < 2:
+                        time.sleep(2 * (attempt + 1))
             if succeeded:
                 break
         if not succeeded and last_err:
@@ -1434,31 +1539,48 @@ def run_job(job):
             list(executor.map(process, enumerate(job.items)))
 
         if job.file_type == 'mp3':
-            for f in list(os.listdir(job.folder)):
-                if not f.lower().endswith('.mp3'):
-                    os.remove(os.path.join(job.folder, f))
+            for root, _, names in os.walk(job.base_folder):
+                for f in names:
+                    if not f.lower().endswith('.mp3'):
+                        os.remove(os.path.join(root, f))
 
-        files = [f for f in os.listdir(job.folder) if os.path.isfile(os.path.join(job.folder, f))]
+        files = [os.path.join(root, f)
+                 for root, _, names in os.walk(job.base_folder) for f in names
+                 if os.path.isfile(os.path.join(root, f))]
         if not files:
+            if job.failed:
+                details = '; '.join(job.failed[:3])
+                suffix = f' (and {len(job.failed) - 3} more)' if len(job.failed) > 3 else ''
+                raise RuntimeError(f'All downloads failed: {details}{suffix}')
             raise RuntimeError('No files were produced. The videos may be unavailable.')
 
         if total == 1:
-            job.output_path = os.path.join(job.folder, files[0])
+            expected_ext = '.mp3' if job.file_type == 'mp3' else '.mp4'
+            candidates = [f for f in files if f.lower().endswith(expected_ext)]
+            if not candidates:
+                raise RuntimeError(f'Download completed without the expected {expected_ext} output.')
+            chosen = max(candidates, key=os.path.getmtime)
+            job.output_path = chosen
         else:
             zip_path = os.path.join(job.folder, 'download.zip')
             prefix = f"{job.zip_folder}/" if job.zip_folder else ''
             # Media files are already compressed - use ZIP_STORED for speed.
             with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_STORED) as zf:
                 used = set()
-                for f in sorted(files):
+                for success_index, path in enumerate(sorted(files), 1):
+                    f = os.path.basename(path)
                     base, ext = os.path.splitext(f)
-                    name = prefix + f
+                    # Original playlist indexes can have gaps when an item
+                    # fails. Number the successfully downloaded files in
+                    # playlist order so the ZIP has a clean consecutive list.
+                    clean_base = re.sub(r'^\d+ - ', '', base)
+                    name = prefix + f'{success_index:02d} - {clean_base}{ext}'
                     counter = 1
                     while name in used:
-                        name = f'{prefix}{base} ({counter}){ext}'
+                        name = f'{prefix}{success_index:02d} - {clean_base} ({counter}){ext}'
                         counter += 1
                     used.add(name)
-                    zf.write(os.path.join(job.folder, f), arcname=name)
+                    zf.write(path, arcname=name)
             job.output_path = zip_path
 
         job.status = 'done'

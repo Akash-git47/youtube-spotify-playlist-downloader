@@ -200,7 +200,7 @@ function selectedItems() {
   return playlistItems
     .filter((item) => selected.has(item.id))
     .map((item) => {
-      const out = { url: item.url, title: item.title };
+      const out = { url: item.url, title: item.title, id: item.id, source: item.source };
       if (item.query) out.query = item.query;
       return out;
     });
@@ -218,7 +218,7 @@ function startSingle(type, quality) {
     showError('Spotify songs are audio only - MP3 is available.');
     return;
   }
-  const item = { url: current.url, title: current.title };
+  const item = { url: current.url, title: current.title, id: current.id, source: current.source };
   if (spot) item.query = current.query;
   const items = [item];
   startDownload(type, items, quality);
